@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import struct
 import threading
 import time
+import urllib.request
 import uuid
 from pathlib import Path
 
@@ -19,6 +21,14 @@ from . import config, history, media
 
 APP_PORT = 45801
 UDP_PORT = 45801
+# Откуда узнать, как этот компьютер виден из интернета. Ученику нужен
+# именно внешний адрес: домашний 192.168… за роутером не работает.
+# Спрашиваем по очереди — один сервис может не отвечать из России.
+IP_SERVICES = (
+    "https://api.ipify.org",
+    "https://ifconfig.me/ip",
+    "https://icanhazip.com",
+)
 # Сколько ждём решения преподавателя, если место занято. Дольше держать
 # ученика в неведении нечестно: он лучше узнает ответ и попробует позже.
 WAIT_DECISION = 120
@@ -61,6 +71,56 @@ def _is_timeout(exc: OSError) -> bool:
     """Сервер не ответил за отведённое время."""
     return isinstance(exc, TimeoutError) or getattr(
         exc, "winerror", None) == 10060 or getattr(exc, "errno", None) == 110
+
+
+# ---------------------------------------------------------------------------
+# Адрес компьютера: домашний и в интернете.
+# ---------------------------------------------------------------------------
+
+def local_ip() -> str:
+    """Адрес этого компьютера в домашней сети (192.168… и подобные).
+
+    Сокет никуда не подключается: он только спрашивает у системы, с
+    какого адреса пошла бы посылка наружу. Так адрес находится и без
+    интернета, сразу.
+    """
+    sock = None
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.connect(("8.8.8.8", 80))
+        return str(sock.getsockname()[0] or "")
+    except OSError:
+        return ""
+    finally:
+        if sock is not None:
+            sock.close()
+
+
+def _looks_like_ipv4(text: str) -> bool:
+    """Ответ сервиса — адрес вида 95.165.1.2, а не страница с рекламой."""
+    text = text.strip()
+    if not re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", text):
+        return False
+    return all(0 <= int(part) <= 255 for part in text.split("."))
+
+
+def public_ip(timeout: float = 6.0) -> str:
+    """Адрес компьютера в интернете — тот, что диктуют ученику.
+
+    Пустая строка — узнать не вышло: сервисы недоступны или сети нет.
+    Это не ошибка программы, поэтому исключений наружу не пускаем.
+    """
+    for url in IP_SERVICES:
+        try:
+            request = urllib.request.Request(
+                url, headers={"User-Agent": "MajorLad"})
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                text = response.read(64).decode("ascii", "ignore")
+        except Exception:  # noqa: BLE001 — пробуем следующий сервис
+            continue
+        if _looks_like_ipv4(text):
+            return text.strip()
+    return ""
 
 
 # ---------------------------------------------------------------------------

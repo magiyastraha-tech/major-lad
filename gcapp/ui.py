@@ -36,7 +36,7 @@ from PySide6.QtWidgets import (
 
 from . import (__version__, audio, cameras, config, effects, history, media,
                runlog, shortcuts, sounds, students, updater)
-from .net import Client, Server
+from .net import Client, Server, local_ip, public_ip
 from .video import FrameReassembler, VideoSender
 
 # На Маке звук и видео идут через системные устройства: встроенные
@@ -1815,6 +1815,9 @@ class MainWindow(QMainWindow):
     sig_history = Signal(object, bool)
     # В кабинет вошёл ученик, и в чат подставлена именно его переписка.
     sig_history_loaded = Signal(str)
+    # Адрес для ученика: в интернете, в домашней сети, порт. Ищем в
+    # фоновом потоке — запрос к сервису может тянуться секунды.
+    sig_address = Signal(str, str, int)
 
     def __init__(self, cfg: dict):
         super().__init__()
@@ -2242,6 +2245,12 @@ class MainWindow(QMainWindow):
         self.settings_button.setAccessibleName("Настройки")
         self.connect_button = QPushButton("Открыть кабинет" if self.is_teacher else "Подключиться")
         self.connect_button.setAccessibleName(self.connect_button.text())
+        # Адрес, который преподаватель диктует ученику. Без этого после
+        # смены внешнего адреса (провайдер выдаёт новый) искать его негде.
+        self.address_button = QPushButton("Адрес для ученика")
+        self.address_button.setAccessibleName(
+            "Показать адрес, который диктуют ученику")
+        self.address_button.setVisible(self.is_teacher)
         self.mic_button = QPushButton("Микрофон включён")
         self.mic_button.setAccessibleName("Микрофон включён")
         # Видео идёт в обе стороны: кнопка камеры есть у всех. Ученик
@@ -2251,6 +2260,7 @@ class MainWindow(QMainWindow):
         self.cam_button.setVisible(not self._video_disabled())
         bottom.addWidget(self.settings_button)
         bottom.addWidget(self.connect_button)
+        bottom.addWidget(self.address_button)
         bottom.addWidget(self.mic_button)
         bottom.addWidget(self.cam_button)
         bottom.addStretch(1)
@@ -2264,6 +2274,7 @@ class MainWindow(QMainWindow):
         self.settings_button.clicked.connect(self.open_settings)
         self.join_button.clicked.connect(self._join)
         self.connect_button.clicked.connect(self._on_connect_button)
+        self.address_button.clicked.connect(self._ask_address)
         self.metro_button.toggled.connect(self._on_metronome_toggle)
         self.bpm_spin.valueChanged.connect(self._on_metronome_value)
         self.beats_spin.valueChanged.connect(self._on_metronome_value)
@@ -2306,6 +2317,7 @@ class MainWindow(QMainWindow):
         self.chat_list.sig_open_link.connect(self._open_chat_link)
         self.chat_list.sig_download.connect(self._download_chat_file)
         self.sig_file_message.connect(self._on_file_message)
+        self.sig_address.connect(self._on_address)
         self.sig_peer.connect(self._on_peer)
         self.sig_ready.connect(self._on_ready)
         self.sig_busy.connect(self._on_busy)
@@ -2318,6 +2330,41 @@ class MainWindow(QMainWindow):
         self.sig_peer_metro.connect(self._on_peer_metro)
 
     # -- запуск ролей -------------------------------------------------------
+
+    def _ask_address(self) -> None:
+        """Узнать адрес, который преподаватель диктует ученику.
+
+        Провайдер может выдать новый внешний адрес, и тогда ученик со
+        старым адресом в настройках в кабинет не попадёт. Кнопка
+        показывает, какой адрес сообщать сейчас. Внешний адрес узнаём в
+        фоновом потоке: запрос к сервису может тянуться секунды.
+        """
+        if not self.is_teacher:
+            return
+        port = int(self.cfg.get("server_port", 45801))
+        self._set_status("Узнаю адрес в интернете…")
+        announce(self.status_label, "Узнаю адрес в интернете.", assertive=True)
+
+        def worker() -> None:
+            self.sig_address.emit(public_ip(), local_ip(), port)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_address(self, public: str, local: str, port: int) -> None:
+        if public:
+            text = (f"Адрес для ученика: {public}, порт {port}. "
+                    f"Если у ученика сохранён другой адрес — продиктуйте ему "
+                    f"этот, и пусть впишет его в настройках.")
+            try:
+                QApplication.clipboard().setText(f"{public}:{port}")
+            except Exception:
+                pass
+        else:
+            text = (f"Адрес в интернете узнать не удалось. В домашней сети "
+                    f"этот компьютер — {local or 'адрес неизвестен'}, "
+                    f"порт {port}. Проверьте интернет на этом компьютере.")
+        self._set_status(text)
+        announce(self.status_label, text, assertive=True)
 
     def _start_teacher(self) -> None:
         name = self.cfg.get("name") or "Преподаватель"
@@ -2346,6 +2393,19 @@ class MainWindow(QMainWindow):
             # метроном и MIDI-клавиатура молчат, пока никто не подключился.
             if self._start_audio():
                 self._set_status("Кабинет открыт, звук запущен. Жду ученика.")
+            # Сразу говорим адрес для ученика: он нужен, как только кабинет
+            # открыт, и меняется вместе с адресом от провайдера.
+            self._ask_address()
+        else:
+            # Молча не закрываться: без кабинета ученик не войдёт, и
+            # человек должен услышать, почему.
+            self.server = None
+            text = (f"Кабинет не открылся: порт "
+                    f"{int(self.cfg.get('server_port', 45801))} занят другой "
+                    f"программой или недоступен. Закройте лишние окна "
+                    f"программы и попробуйте ещё раз.")
+            self._set_status(text)
+            announce(self.status_label, text, assertive=True)
 
     def _start_student(self) -> None:
         name = self.cfg.get("name", "").strip()
@@ -2553,6 +2613,10 @@ class MainWindow(QMainWindow):
         self.connect_button.setText("Отключиться")
         self.connect_button.setAccessibleName("Отключиться")
         self._start_audio()
+        if not self.is_teacher:
+            # Ученик тоже отправляет видео. Камера включается только
+            # теперь — после того, как связь установлена и звук запущен.
+            self._start_video()
         # Преподаватель должен знать, не остался ли метроном включённым с
         # прошлого урока: метроном ведёт только одна сторона.
         if self.client is not None and not self.is_teacher:
@@ -2695,10 +2759,9 @@ class MainWindow(QMainWindow):
         # продолжается, ждём ключевой кадр.
         self.reassembler.reset()
         if not self.is_teacher:
-            # Ученик тоже отправляет видео, если оно не отключено
-            # в настройках.
-            if self.engine.running:
-                self._start_video()
+            # Камеру ученика запускаем не здесь: видеопоток посреди
+            # рукопожатия ни к чему. Это делает _on_ready, когда связь
+            # установлена целиком.
             return
         if self.is_teacher:
             # Если прошлый урок ещё не закрыт отдельным сигналом (ученика
