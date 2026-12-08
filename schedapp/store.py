@@ -28,7 +28,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from . import dates, mirror, paths
+from . import dates, logbook, mirror, paths
 
 DB_FILE = "Мажорный лад Расписание.db"
 BACKUP_DIR = "Резерв"
@@ -332,6 +332,9 @@ class Store:
         self.blocks: list[Block] = []
 
         self._db_path = self.folder / DB_FILE
+        # Битая база не должна оставить человека без программы: до
+        # открытия проверяем файл и при необходимости берём копию.
+        self._repair()
         migrated = not self._db_path.exists()
         if not migrated and self._db_empty():
             # Базу стёрли или она осталась пустой — старые файлы ещё
@@ -345,6 +348,11 @@ class Store:
             self._conn.executescript(_SCHEMA)
         self._migrate()
         self.load()
+        logbook.info(
+            f"Данные загружены: учеников {len(self.students)}, "
+            f"абонементов {len(self.subscriptions)}, "
+            f"уроков {len(self.lessons)}, оплат {len(self.payments)}, "
+            f"исключений {len(self.blocks)}.")
         # Номер сохранения — «часы» для синхронизации: по нему видно,
         # чья копия в облаке свежее, не сверяя время на устройствах.
         self.save_no = self._read_save_no()
@@ -453,6 +461,69 @@ class Store:
             # Резервная копия — страховка, а не условие работы: не вышло,
             # программа всё равно должна открыться.
             pass
+
+    def _repair(self) -> None:
+        """Проверить базу до открытия и заменить её копией, если битая.
+
+        SQLite держит целостность сам, но выключение компьютера посреди
+        записи или сбойный диск могут испортить файл. Тогда программа
+        берёт самую свежую копию из `Data/Резерв`. Если копии нет —
+        битый файл не удаляем: убираем его в `Резерв/Повреждённые`,
+        чтобы можно было посмотреть, и начинаем с чистой базы.
+        """
+        if not self._db_path.exists():
+            return
+        broken = ""
+        try:
+            conn = sqlite3.connect(str(self._db_path))
+            try:
+                row = conn.execute("PRAGMA quick_check").fetchone()
+            finally:
+                conn.close()
+            if row and row[0] == "ok":
+                return
+            broken = "проверка целостности не прошла"
+        except sqlite3.DatabaseError as error:
+            broken = f"база не открылась: {error}"
+
+        logbook.warn(f"База данных: {broken}.")
+        damaged = self.folder / BACKUP_DIR / "Повреждённые"
+        try:
+            damaged.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(self._db_path,
+                         damaged / f"{date.today():%Y-%m-%d}{self._db_path.suffix}")
+        except OSError:
+            pass
+
+        backups = sorted((self.folder / BACKUP_DIR).glob("*.db"))
+        if backups:
+            newest = backups[-1]
+            try:
+                shutil.copy2(newest, self._db_path)
+            except OSError as error:
+                logbook.error("Копию базы не удалось положить на место.", error)
+                return
+            logbook.warn(f"База восстановлена из копии {newest.name}.")
+            self.notice = ("База данных не открылась. Данные восстановлены "
+                           f"из копии за {newest.stem}.")
+            return
+
+        target = damaged / f"{date.today():%Y-%m-%d}{self._db_path.suffix}"
+        if target.exists():
+            try:
+                self._db_path.replace(target)
+            except OSError as error:
+                logbook.error("Битый файл базы не удалось убрать.", error)
+                return
+        else:
+            try:
+                self._db_path.unlink()
+            except OSError:
+                pass
+        logbook.error(f"База повреждена, копии нет. Файл сохранён: {target}.")
+        self.notice = ("База данных повреждена, а копии не нашлось. Программа "
+                       "начала с чистой базы; испорченный файл сохранён "
+                       "в папке Резерв, внутри папки Повреждённые.")
 
     def _db_empty(self) -> bool:
         try:

@@ -1,9 +1,8 @@
 """Напоминания об уроках и сроках услуг.
 
-Программа тикает раз в полминуты и смотрит, не пора ли что-то сказать:
-за сутки до урока, за час и за пять минут. Каждое напоминание звучит на
-пять минут раньше круглой отметки: урок во вторник в 11:00 — напоминания
-в понедельник в 10:55, во вторник в 9:55 и во вторник в 10:55.
+Программа тикает раз в полминуты и смотрит, не пора ли что-то сказать.
+Перед уроком напоминание одно — за десять минут: урок во вторник в
+11:00 — напоминание в 10:50, чтобы успеть услышать и собраться.
 В начале урока ничего спрашивать не нужно: урок стартует сам по
 расписанию, и через сорок пять минут служба спрашивает, прошёл ли он.
 Если ответа нет, вопрос повторяется через час, пока не будет ответа.
@@ -26,11 +25,9 @@ from PySide6.QtCore import QObject, QTimer, Signal
 from . import dates, services
 from .store import LESSON_WAIT, Lesson, Payment, plural
 
-DAY = timedelta(days=1)
-HOUR = timedelta(hours=1)
-# Пять минут — тот запас, на который напоминания опережают урок: до
-# начала остаётся время услышать и собраться.
-EARLY = timedelta(minutes=5)
+# Напоминание одно — за десять минут до урока: до начала остаётся
+# время услышать и собраться.
+BEFORE = timedelta(minutes=10)
 
 # После урока напоминания не нужны: если программа запустилась позже,
 # сообщения за прошедшие дни не вываливаются пачкой.
@@ -39,14 +36,12 @@ LATE_WINDOW = timedelta(hours=6)
 ASK_EVERY = timedelta(hours=1)
 LESSON_LENGTH = timedelta(minutes=45)
 
-# За сутки, за час и за пять минут — каждое на пять минут раньше
-# круглой отметки. Например, урок во вторник в 11:00: напоминание в
-# понедельник в 10:55, во вторник в 9:55 и во вторник в 10:55.
-KINDS = (
-    ("день", DAY + EARLY),
-    ("час", HOUR + EARLY),
-    ("пять", EARLY),
-)
+KINDS = (("десять", BEFORE),)
+
+# Насколько напоминание может опоздать и всё ещё быть полезным: если
+# программу включили за три минуты до урока, сказать «через три минуты»
+# ещё можно. Совсем пропущенное помечаем сработавшим и молчим.
+GRACE = {"десять": timedelta(minutes=10)}
 
 
 class ReminderService(QObject):
@@ -123,15 +118,20 @@ class ReminderService(QObject):
                 continue
             stamp = lesson.stamp
 
-            # Напоминания до урока: за сутки, за час и за пять минут.
+            # Напоминание за десять минут до урока. После начала урока
+            # оно бессмысленно, а сильно опоздавшее только путает:
+            # пропущенное отмечаем и молчим.
             for kind, delta in KINDS:
                 mark = (lesson.uid, kind)
                 if mark in self._fired:
                     continue
                 moment = stamp - delta
-                if moment <= now < stamp + LATE_WINDOW:
-                    self._fired.add(mark)
-                    self.soon.emit(lesson, kind)
+                if now < moment:
+                    continue
+                self._fired.add(mark)
+                if now >= stamp or now - moment > GRACE[kind]:
+                    continue
+                self.soon.emit(lesson, kind)
 
             # Начало урока: в назначенное время урок стартует сам.
             # Кнопка «Начать урок» ставит свою отметку через
@@ -178,21 +178,31 @@ class ReminderService(QObject):
             self.service_soon.emit(payment, end, days)
 
 
-def soon_text(lesson: Lesson, kind: str) -> str:
-    """Фраза напоминания до урока — одна на все три вида.
+def _left_words(left: timedelta) -> str:
+    """Сколько осталось до урока — словами, по настоящему времени."""
+    if left.total_seconds() <= 30:
+        return "Урок начинается."
+    minutes = max(1, int(round(left.total_seconds() / 60)))
+    if minutes == 1:
+        return "Через минуту урок."
+    if minutes <= 4:
+        return f"Через {minutes} минуты урок."
+    return f"Через {minutes} минут урок."
 
-    Виды приходят с запасом в пять минут, поэтому «через час» звучит
-    как «примерно через час»: до урока остаётся час и пять минут.
+
+def soon_text(lesson: Lesson, kind: str, now: datetime | None = None) -> str:
+    """Фраза напоминания: «Через 10 минут урок. Анна, в 18:00.»
+
+    Сколько осталось, считается по настоящему времени — так фраза не
+    врёт, даже если программа запустилась чуть позже отметки.
 
     Имя стоит отдельно, без «с»: склонять фамилии программа не умеет,
     а «урок с Андрей Булкин» диктор прочитает как ошибку.
     """
-    who = f"{lesson.student}, в {lesson.time}."
-    if kind == "день":
-        return f"Завтра урок. {who}"
-    if kind == "час":
-        return f"Примерно через час урок. {who}"
-    return f"Через пять минут урок. {who}"
+    now = now or datetime.now()
+    who = (f"{lesson.student}, в {lesson.time}." if lesson.time
+           else f"{lesson.student}.")
+    return f"{_left_words(lesson.stamp - now)} {who}"
 
 
 def _day_words(day: date) -> str:

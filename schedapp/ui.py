@@ -23,8 +23,8 @@ from PySide6.QtWidgets import (
     QScrollArea, QSpinBox, QTabWidget, QVBoxLayout, QWidget, QSystemTrayIcon,
 )
 
-from . import (__version__, autostart, dates, services, settings, sounds,
-               store as data, sync, updater)
+from . import (__version__, autostart, dates, logbook, services, settings,
+               sounds, store as data, sync, updater)
 from .reminders import (KINDS, LATE_WINDOW, LESSON_LENGTH, ReminderService,
                         service_text, soon_text)
 from .store import (DIRECTIONS, FORMATS, LESSON_CANCELLED, LESSON_DONE,
@@ -4566,6 +4566,9 @@ class MainWindow(QMainWindow):
         свёрнута — ещё и сообщением трея: NVDA читает его и из трея.
         Всё, что не подтвердили, остаётся на вкладке «Уведомления».
         """
+        # В журнал — каждая произнесённая фраза: если напоминание
+        # прозвучало не так, по журналу видно, что именно сказано.
+        logbook.info(f"Сказано: {text}")
         announce(self, text, assertive=True)
         # Сообщение трея — только когда окно не на экране. Иначе диктор
         # читал одно и то же дважды: объявление и всплывающую подсказку.
@@ -4770,11 +4773,32 @@ class MainWindow(QMainWindow):
         self.notifications_list = QListWidget()
         self.notifications_list.setAccessibleName("Уведомления")
         lay.addWidget(self.notifications_list, 1)
+
+        # Клавиши работают, пока фокус в списке уведомлений: Enter —
+        # подтвердить, Delete — отмена. Обычный Enter и Enter цифрового
+        # блока — одна и та же кнопка «да».
+        self._notification_shortcuts = []
+        for key, action in (
+                (Qt.Key.Key_Return, self.confirm_notification),
+                (Qt.Key.Key_Enter, self.confirm_notification),
+                (Qt.Key.Key_Delete, self.cancel_notification)):
+            shortcut = QShortcut(QKeySequence(key), self.notifications_list)
+            shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+            shortcut.activated.connect(lambda handler=action: handler())
+            self._notification_shortcuts.append(shortcut)
+
         row = QHBoxLayout()
         self.confirm_button = QPushButton("Подтвердить")
+        self.confirm_button.setAccessibleName("Подтвердить уведомление")
         self.confirm_button.clicked.connect(
             lambda _checked=False: self.confirm_notification())
         row.addWidget(self.confirm_button)
+        self.cancel_button = QPushButton("Отмена")
+        self.cancel_button.setAccessibleName(
+            "Отменить урок или убрать уведомление")
+        self.cancel_button.clicked.connect(
+            lambda _checked=False: self.cancel_notification())
+        row.addWidget(self.cancel_button)
         row.addStretch(1)
         lay.addLayout(row)
         self.notifications_page = page
@@ -4808,7 +4832,7 @@ class MainWindow(QMainWindow):
                     key = f"soon:{lesson.uid}:{latest}"
                     if key not in self._dismissed:
                         result.append((key, "soon",
-                                       soon_text(lesson, latest), lesson))
+                                       soon_text(lesson, latest, now), lesson))
             key = f"finish:{lesson.uid}"
             started = self.reminders.started_at(lesson)
             # Урок, начатый в этой сессии, спрашиваем до подтверждения,
@@ -4861,7 +4885,8 @@ class MainWindow(QMainWindow):
         self.tabs.setTabText(
             index, "Уведомления" if not pending
             else f"Уведомления ({len(pending)})")
-        self.notifications_hint.setText("")
+        self.notifications_hint.setText(
+            "Enter — подтвердить уведомление, Delete — отмена.")
         self.update_tab_visibility()
 
     def confirm_notification(self) -> None:
@@ -4905,6 +4930,61 @@ class MainWindow(QMainWindow):
         self.save_dismissed()
         self.refresh_all()
         announce(self, speech, assertive=True)
+
+    def cancel_notification(self) -> None:
+        """Отмена выбранного уведомления.
+
+        Урок отменяется: он остаётся в журнале со статусом «отменён»,
+        а напоминания о нём прекращаются. Счётчик абонемента при этом
+        не меняется — урок ведь не проведён. Уведомление об услуге
+        просто убирается: срок услуги от этого не сдвигается.
+        """
+        item = self.notifications_list.currentItem()
+        if item is None:
+            announce(self, "В списке уведомлений ничего не выбрано.",
+                     assertive=True)
+            return
+        key = item.data(Qt.ItemDataRole.UserRole)
+        kind = item.data(Qt.ItemDataRole.UserRole + 1)
+        record = None
+        for pending_key, _kind, _text, pending_record in \
+                self.pending_notifications():
+            if pending_key == key:
+                record = pending_record
+                break
+        if record is None:
+            self.refresh_notifications()
+            return
+
+        if kind == "service":
+            self._dismissed.add(key)
+            self.save_dismissed()
+            self.refresh_all()
+            announce(self, f"Уведомление об услуге убрано. {record.student}.",
+                     assertive=True)
+            return
+
+        lesson = record
+        when = dates.fmt_date(lesson.day)
+        if lesson.time:
+            when += f" в {lesson.time}"
+        answer = QMessageBox.question(
+            self, "Отменить урок",
+            f"Отменить урок {lesson.student}, {when}?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if answer != QMessageBox.StandardButton.Yes:
+            announce(self, "Урок не отменён.")
+            return
+        lesson.status = LESSON_CANCELLED
+        self.store.update_lesson(lesson)
+        self.store.recount_used()
+        self.reminders.mark_cancelled(lesson)
+        self._dismissed.add(key)
+        self.save_dismissed()
+        self.refresh_all()
+        announce(self, f"Урок {lesson.student}, {when}, отменён.",
+                 assertive=True)
 
     # --- начало урока -----------------------------------------------------
 
@@ -5051,6 +5131,20 @@ def already_running() -> bool:
     return False
 
 
+def _show_program_error(detail: str) -> None:
+    """Окошко о сбое с понятной фразой — диктор прочитает и это."""
+    text = ("Что-то пошло не так, но программа продолжает работать.\n\n"
+            f"{detail}\n\n"
+            "Подробности записаны в папку «Логи» внутри папки Data: "
+            "там файл сегодняшнего дня.")
+    box = QMessageBox()
+    box.setWindowTitle("Мажорный лад Расписание")
+    box.setIcon(QMessageBox.Icon.Warning)
+    box.setText(text)
+    box.setAccessibleName(text)
+    box.exec()
+
+
 def main() -> int:
     # Запуск при входе в Windows: ключ `--tray` — окно не открываем,
     # программа живёт в трее.
@@ -5070,8 +5164,12 @@ def main() -> int:
     updater.cleanup_backup()
     updater.cleanup_staged()
     sounds.ensure()
+    logbook.setup(__version__,
+                  "Запуск в фоне — автозапуск при входе в Windows."
+                  if background else "")
 
     app = QApplication(sys.argv)
+    logbook.install_excepthook(_show_program_error)
     if already_running():
         box = QMessageBox()
         box.setWindowTitle("Мажорный лад Расписание")
