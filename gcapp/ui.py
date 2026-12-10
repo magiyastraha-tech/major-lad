@@ -1984,6 +1984,9 @@ class MainWindow(QMainWindow):
             # ученик, — у каждого своя.
             self._start_teacher()
         else:
+            # Своя переписка ученика уже лежит в History: показываем её
+            # сразу, ещё до подключения к преподавателю.
+            self._show_saved_history()
             QTimer.singleShot(300, self._start_student)
 
     # -- построение интерфейса ----------------------------------------------
@@ -2231,11 +2234,17 @@ class MainWindow(QMainWindow):
         self.file_button.setAccessibleName("Отправить файл")
         self.download_button = QPushButton("Скачать")
         self.download_button.setAccessibleName("Скачать файл")
+        # Папка с аудио: сюда «Скачать» кладёт файлы от собеседника.
+        # Открыть её нужно сразу после импорта — файл видно и можно
+        # перетащить в свою программу.
+        self.folder_button = QPushButton("Открыть папку")
+        self.folder_button.setAccessibleName("Открыть папку с аудио")
         input_row.addWidget(label_for("Сообщение", self.message_edit))
         input_row.addWidget(self.message_edit, 1)
         input_row.addWidget(self.send_button)
         input_row.addWidget(self.file_button)
         input_row.addWidget(self.download_button)
+        input_row.addWidget(self.folder_button)
         chat_layout.addLayout(input_row)
         layout.addWidget(chat_group, 2)
 
@@ -2251,6 +2260,10 @@ class MainWindow(QMainWindow):
         self.address_button.setAccessibleName(
             "Показать адрес, который диктуют ученику")
         self.address_button.setVisible(self.is_teacher)
+        # Журналы ученика: он отправляет их сам по этой кнопке.
+        self.logs_button = QPushButton("Запросить журналы")
+        self.logs_button.setAccessibleName("Запросить журналы ученика")
+        self.logs_button.setVisible(self.is_teacher)
         self.mic_button = QPushButton("Микрофон включён")
         self.mic_button.setAccessibleName("Микрофон включён")
         # Видео идёт в обе стороны: кнопка камеры есть у всех. Ученик
@@ -2261,6 +2274,7 @@ class MainWindow(QMainWindow):
         bottom.addWidget(self.settings_button)
         bottom.addWidget(self.connect_button)
         bottom.addWidget(self.address_button)
+        bottom.addWidget(self.logs_button)
         bottom.addWidget(self.mic_button)
         bottom.addWidget(self.cam_button)
         bottom.addStretch(1)
@@ -2271,6 +2285,8 @@ class MainWindow(QMainWindow):
         self.send_button.clicked.connect(self._send_message)
         self.file_button.clicked.connect(self._send_file)
         self.download_button.clicked.connect(lambda: self._download_chat_file())
+        self.folder_button.clicked.connect(self._open_media_folder)
+        self.logs_button.clicked.connect(self._request_logs)
         self.settings_button.clicked.connect(self.open_settings)
         self.join_button.clicked.connect(self._join)
         self.connect_button.clicked.connect(self._on_connect_button)
@@ -4088,6 +4104,31 @@ class MainWindow(QMainWindow):
         else:
             self._set_status("Файл не отправлен: нет соединения.")
 
+    def _open_media_folder(self) -> None:
+        """Открывает папку Media — туда «Скачать» кладёт аудио от собеседника."""
+        folder = media.media_dir()
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))):
+            text = f"Не удалось открыть папку. Она здесь: {folder}"
+            self._set_status(text)
+            announce(self.logs_button if self.is_teacher else self.folder_button,
+                     text)
+
+    def _request_logs(self) -> None:
+        """Просит ученика прислать journal работы и падений.
+
+        Кнопка есть только у преподавателя: ученик отправляет файлы сам,
+        а они ложатся в Data/Log с его именем.
+        """
+        if self.server is None:
+            text = "Сначала откройте кабинет."
+            self._set_status(text)
+            announce(self.logs_button, text)
+            return
+        if not self.server.request_logs():
+            return
+        announce(self.logs_button,
+                 "Запросил журналы. Они появятся в папке Log.")
+
     def _on_file_message(self, who: str, path: str) -> None:
         """Пришёл файл: строка в чате с привязкой к файлу на диске.
 
@@ -4204,7 +4245,7 @@ class MainWindow(QMainWindow):
         программы разговором не считаются — исключение keep: заметки
         вроде окончания урока владелец потом просматривает.
         """
-        if not self.is_teacher or not mid or mid.startswith("local-"):
+        if not mid or mid.startswith("local-"):
             return
         if sender == "система" and not keep:
             return
@@ -4221,7 +4262,12 @@ class MainWindow(QMainWindow):
         if len(self._history) > history.MAX_MESSAGES:
             # Режем на месте: у сервера тот же список, его нельзя заменять.
             del self._history[:len(self._history) - history.MAX_MESSAGES]
-        student = owner or self._history_student_name()
+        if self.is_teacher:
+            student = owner or self._history_student_name()
+        else:
+            # У ученика на компьютере только его переписка — с его же
+            # именем в папке History. Чужие разговоры сюда не попадают.
+            student = str(self.cfg.get("name") or "").strip()
         if student:
             history.save(self._history, student)
 
@@ -4234,6 +4280,38 @@ class MainWindow(QMainWindow):
         """
         active = self.server.active_name if self.server is not None else ""
         return str(active or self._history_student)
+
+    def _show_saved_history(self) -> None:
+        """Показывает ученику переписку, сохранённую на этом компьютере.
+
+        Раньше история жила только у преподавателя, и без связи чат был
+        пуст: вспомнить, о чём говорили в прошлый раз, было негде.
+        """
+        if self.is_teacher:
+            return
+        own = str(self.cfg.get("name") or "").strip()
+        if not own:
+            return
+        messages = history.load(own)
+        if not messages:
+            return
+        self._history = list(messages)
+        self._history_student = own
+        chunk = messages[-PAGE:]
+        self._history_more = len(messages) > len(chunk)
+        self._loading_history = True
+        try:
+            self.chat_list.clear()
+            for m in chunk:
+                self._add_chat_item(
+                    self._display_sender(str(m.get("sender") or "")),
+                    str(m.get("text") or ""),
+                    str(m.get("id") or ""),
+                    self._parse_time(m.get("time")))
+        finally:
+            self._loading_history = False
+        self._refresh_chat()
+        self.chat_list.scrollToBottom()
 
     def _on_history_loaded(self, student: str) -> None:
         """Показывает переписку ученика, который вошёл в кабинет.
@@ -4361,6 +4439,18 @@ class MainWindow(QMainWindow):
         if not chunk:
             self._history_more = False
             return
+        if not self.is_teacher:
+            # У ученика копия переписки ведётся у себя: пришла порция
+            # от преподавателя — сличаем по номерам сообщений и сохраняем.
+            merged = {str(m.get("id") or ""): m for m in self._history}
+            for m in chunk:
+                merged[str(m.get("id") or "")] = m
+            self._history = sorted(
+                (m for key, m in merged.items() if key),
+                key=lambda m: str(m.get("time") or ""))
+            own = str(self.cfg.get("name") or "").strip()
+            if own and self._history:
+                history.save(self._history, own)
         self._prepend_history(chunk)
         self._history_more = bool(more)
 

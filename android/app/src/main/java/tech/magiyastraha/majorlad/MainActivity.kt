@@ -2,12 +2,14 @@ package tech.magiyastraha.majorlad
 
 import android.Manifest
 import android.app.AlertDialog
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
@@ -129,6 +131,12 @@ class MainActivity : AppCompatActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         migrateSettings()
+        // Журналы нужны преподавателю без танцев с настройками: пишем их
+        // с запуска, а стек падения — в crash.log рядом.
+        CrashLog.install(logDir(),
+            "Мажорный лад " + BuildConfig.VERSION_NAME +
+                (if (isTeacher) ", преподаватель" else ", ученик"))
+        startRunLog()
         setContentView(R.layout.activity_main)
         bindViews()
         setupTabs()
@@ -327,12 +335,17 @@ class MainActivity : AppCompatActivity() {
             { bmp -> onFrame(bmp) },
             { file, path, media -> onFileReceived(file, path, media) },
             { on, bpm, beats, hello -> onPeerMetro(on, bpm, beats, hello) },
-            { before, limit -> store.page(before, limit) },
+            { who, before, limit ->
+                // У преподавателя переписка каждого ученика в своём файле.
+                store.switchTo(who)
+                store.page(before, limit)
+            },
             { tracksFromPlayer() },
             { name2 -> trackBytes(name2) },
             { list -> onMediaList(list) },
             { text -> setStatus(text) },
-            { file, data, media -> saveIncoming(file, data, media) }
+            { file, data, media -> saveIncoming(file, data, media) },
+            { name, data -> saveStudentLog(name, data) }
         )
         server = srv
         srv.start()
@@ -385,7 +398,8 @@ class MainActivity : AppCompatActivity() {
             { on, bpm, beats, hello -> onPeerMetro(on, bpm, beats, hello) },
             { file, data, media -> saveIncoming(file, data, media) },
             { tracksFromPlayer() },
-            { name2 -> trackBytes(name2) }
+            { name2 -> trackBytes(name2) },
+            { myLogFiles() }
         )
         client = c
         c.connect()
@@ -393,6 +407,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun onPeerJoined(peer: String) {
+        if (isTeacher) {
+            store.switchTo(peer)
+            chatVersion++
+            chatAdapter?.notifyDataSetChanged()
+        }
         connected = true
         attachAudio(10)
         updateButtons()
@@ -702,7 +721,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun onHistory(list: List<ChatMsg>) {
-        store.replaceAll(list)
+        // У ученика к сохранённому добавляем то, что прислал преподаватель.
+        // Замена стёрла бы всё, что он успел наговорить без связи.
+        store.mergeAll(list)
         chatVersion++
         chatAdapter?.notifyDataSetChanged()
         chatList?.post { chatList?.setSelection((chatAdapter?.count ?: 1) - 1) }
@@ -910,6 +931,9 @@ class MainActivity : AppCompatActivity() {
             if (isTeacher) server?.requestMediaList() else client?.requestMediaList()
             setStatus("Спрашиваем у собеседника список треков")
         }
+        // Показать, где лежат аудиофайлы: их присылает преподаватель.
+        (findViewById<View>(viewId("btnOpenFolder")) as? Button)
+            ?.setOnClickListener { openMusicFolder() }
         findViewById<Button>(R.id.btnBack).setOnClickListener { player.seekBy(-5000L) }
         findViewById<Button>(R.id.btnForward).setOnClickListener { player.seekBy(5000L) }
         btnPlay?.setOnClickListener {
@@ -1078,6 +1102,15 @@ class MainActivity : AppCompatActivity() {
             setStatus("Запись остановлена. Файл можно отправить кнопкой «Отправить лог»")
         }
         btnLogShare.setOnClickListener { shareRunLog() }
+        // У преподавателя есть с кого спросить журналы и что разобрать.
+        val btnLogRequest = view.findViewById<Button>(R.id.btnLogRequest)
+        val btnLogShareAll = view.findViewById<Button>(R.id.btnLogShareAll)
+        if (isTeacher) {
+            btnLogRequest.visibility = View.VISIBLE
+            btnLogShareAll.visibility = View.VISIBLE
+            btnLogRequest.setOnClickListener { requestLogs() }
+            btnLogShareAll.setOnClickListener { shareAllLogs() }
+        }
 
         AlertDialog.Builder(this)
             .setTitle("Настройки, версия ${BuildConfig.VERSION_NAME}")
@@ -1198,6 +1231,125 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {
             setStatus("На телефоне нет программы, которой можно отправить файл")
         }
+    }
+
+    /** Свои журналы для преподавателя: текущий и стек падения. */
+    private fun myLogFiles(): List<Pair<String, ByteArray>> {
+        RunLog.flush()
+        val out = ArrayList<Pair<String, ByteArray>>()
+        val main = RunLog.current() ?: RunLog.lastFile(logDir())
+        if (main != null && main.exists()) {
+            try {
+                out.add("majorlad.log" to main.readBytes())
+            } catch (_: Exception) {
+            }
+        }
+        val crash = CrashLog.current()
+        if (crash != null && crash.exists() && crash.length() > 0) {
+            try {
+                out.add("crash.log" to crash.readBytes())
+            } catch (_: Exception) {
+            }
+        }
+        return out
+    }
+
+    /** Журнал ученика кладём рядом со своим, с его именем в начале. */
+    private fun saveStudentLog(name: String, data: ByteArray): String {
+        val dir = logDir()
+        try {
+            dir.mkdirs()
+        } catch (_: Exception) {
+        }
+        val who = (server?.peerName() ?: "").ifEmpty { "ученик" }
+            .replace('/', '_').replace('\\', '_')
+        val safe = name.substringAfterLast('/').substringAfterLast('\\')
+            .ifEmpty { "журнал.log" }
+        val target = File(dir, "$who-$safe")
+        return try {
+            target.writeBytes(data)
+            target.absolutePath
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    /** Попросить у подключённого ученика его журналы. */
+    private fun requestLogs() {
+        val srv = server
+        if (srv == null || !srv.isConnected()) {
+            setStatus("Сначала дождитесь ученика — просить журналы пока не у кого")
+            announce("Сначала дождитесь ученика")
+            return
+        }
+        srv.requestLogs()
+        setStatus("Запросил журналы ученика")
+        announce("Запросил журналы ученика. Они появятся в папке журналов")
+    }
+
+    /** Отдать все собранные журналы в другую программу — например, в Telegram. */
+    private fun shareAllLogs() {
+        RunLog.flush()
+        val files = logDir().listFiles { f -> f.isFile && f.name.endsWith(".log") }
+            ?.sortedByDescending { it.lastModified() }
+            ?.take(10)
+            ?: emptyList()
+        if (files.isEmpty()) {
+            setStatus("Журналов пока нет")
+            announce("Журналов пока нет")
+            return
+        }
+        val uris = ArrayList<Uri>()
+        for (f in files) {
+            try {
+                uris.add(FileProvider.getUriForFile(
+                    this, "$packageName.fileprovider", f))
+            } catch (_: Exception) {
+            }
+        }
+        if (uris.isEmpty()) {
+            setStatus("Не удалось подготовить журналы к отправке")
+            return
+        }
+        val send = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+            type = "*/*"
+            putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+            putExtra(Intent.EXTRA_SUBJECT, "Журналы Мажорного лада")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        try {
+            startActivity(Intent.createChooser(send, "Отправить журналы"))
+        } catch (_: Exception) {
+            setStatus("На телефоне нет программы, которой можно отправить журналы")
+        }
+    }
+
+    /**
+     * Открыть папку с аудио: принятые треки лежат в «Музыка/Мажорный лад».
+     * Если проводник так не умеет — говорим, где искать, вслух и на экране.
+     */
+    private fun openMusicFolder() {
+        val uri = DocumentsContract.buildDocumentUri(
+            "com.android.externalstorage.documents", "primary:Music/Мажорный лад")
+        val intent = Intent(Intent.ACTION_VIEW).apply {
+            setDataAndType(uri, "vnd.android.document/directory")
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        val opened = try {
+            startActivity(intent)
+            true
+        } catch (_: ActivityNotFoundException) {
+            false
+        } catch (_: Exception) {
+            false
+        }
+        val text = if (opened) {
+            "Открыл папку с аудио: Музыка, Мажорный лад"
+        } else {
+            "Проводник не открылся. Аудио лежит в папке Музыка, Мажорный лад"
+        }
+        setStatus(text)
+        announce(text)
     }
 
     private fun audioDevices(): Pair<List<Pair<Int, String>>, List<Pair<Int, String>>> {

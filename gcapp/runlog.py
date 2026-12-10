@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import os
 import sys
 import threading
 from datetime import datetime
@@ -25,9 +26,69 @@ _lock = threading.Lock()
 _state: dict = {"path": None}
 
 
+def _prefix() -> str:
+    """Начало имени журнала. У преподавателя — «учитель».
+
+    В папке Log у преподавателя лежат и его журнал, и журналы учеников.
+    Без пометки в имени их не различить, поэтому свой он подписывает
+    «учитель», а присланные — именем ученика.
+    """
+    return "учитель-" if _state.get("role") == "teacher" else ""
+
+
 def log_path() -> Path:
-    """Путь к журналу: в папке Data рядом с программой."""
-    return config.data_dir() / "majorlad.log"
+    """Путь к журналу: папка Data/Log рядом с программой."""
+    return config.logs_dir() / f"{_prefix()}majorlad.log"
+
+
+def crash_path() -> Path:
+    """Журнал жёстких падений: рядом с обычным, с той же пометкой."""
+    return config.logs_dir() / f"{_prefix()}crash.log"
+
+
+def _move_old(name: str, target: Path) -> None:
+    """Переносит журнал прошлых версий из корня Data в папку Log.
+
+    До папки Log журналы лежали прямо в Data. Старый файл переносим
+    под новым именем, а не выбрасываем: в нём остаётся история уроков.
+    """
+    old = config.data_dir() / name
+    try:
+        if old.is_file() and not target.exists():
+            os.replace(old, target)
+    except OSError:
+        pass
+
+
+def _safe_who(name: str) -> str:
+    """Имя ученика, пригодное для файла на Windows."""
+    clean = "".join("-" if (ch in '<>:"/\\|?*' or ord(ch) < 32) else ch
+                    for ch in str(name or ""))
+    clean = clean.strip(" .")
+    if not clean:
+        return "ученик"
+    if clean.upper() in {"CON", "PRN", "AUX", "NUL"}:
+        clean = "_" + clean
+    return clean[:60].strip(" .") or "ученик"
+
+
+def save_received_log(name: str, data: bytes, who: str) -> Path:
+    """Кладёт присланный журнал в Data/Log с именем отправителя.
+
+    `who` — имя ученика, `name` — имя файла (crash.log или majorlad.log).
+    Файл получается вида «Анна-majorlad.log».
+    """
+    safe = _safe_who(who)
+    suffix = Path(str(name or "журнал.log")).name
+    path = config.logs_dir() / f"{safe}-{suffix}"
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+        os.replace(tmp, path)
+    except OSError as exc:
+        raise OSError(str(exc)) from exc
+    return path
 
 
 def _rotate(path: Path) -> None:
@@ -43,7 +104,11 @@ def _rotate(path: Path) -> None:
 
 def start(role: str = "", version: str = "") -> Path:
     """Открывает новый сеанс в журнале и пишет шапку."""
+    _state["role"] = str(role or "")
     path = log_path()
+    # Журналы прошлых версий лежат в корне Data — переносим в папку Log.
+    _move_old("majorlad.log", path)
+    _move_old("crash.log", crash_path())
     _state["path"] = path
     with _lock:
         _rotate(path)

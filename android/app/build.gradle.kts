@@ -11,8 +11,8 @@ android {
         applicationId = "tech.magiyastraha.majorlad"
         minSdk = 24
         targetSdk = 34
-        versionCode = 12
-        versionName = "0.7.4"
+        versionCode = 13
+        versionName = "0.7.6"
     }
 
     buildFeatures {

@@ -34,6 +34,7 @@ class NetClient(
     private val saveFile: (name: String, data: ByteArray, media: Boolean) -> String,
     private val mediaTracks: () -> List<Pair<String, Long>>,
     private val mediaBytes: (String) -> ByteArray?,
+    private val logFiles: () -> List<Pair<String, ByteArray>>,
 ) {
     private var socket: Socket? = null
     private var input: DataInputStream? = null
@@ -138,6 +139,38 @@ class NetClient(
                     "size" to data.size, "media" to true),
                 data)
         } catch (_: Exception) {
+        }
+    }
+
+    /** Ответ на просьбу преподавателя: шлём свои журналы работы. */
+    private fun sendLogs() {
+        val o = out
+        if (o == null) return
+        val files = try {
+            logFiles()
+        } catch (_: Exception) {
+            emptyList()
+        }
+        if (files.isEmpty()) {
+            post { onStatus("Преподаватель просит журналы, а своих не нашлось") }
+            return
+        }
+        var sent = 0
+        for ((name, data) in files) {
+            try {
+                Proto.send(o, outLock,
+                    mapOf("type" to "file_start", "name" to name,
+                        "size" to data.size, "log" to true, "media" to false),
+                    data)
+                sent++
+            } catch (_: Exception) {
+            }
+        }
+        post {
+            onStatus(
+                if (sent > 0) "Журналы отправлены преподавателю"
+                else "Журналы не ушли — связь оборвалась"
+            )
         }
     }
 
@@ -262,6 +295,7 @@ class NetClient(
                         post { onMediaList(tracks) }
                     }
                 }
+                "logs_req" -> sendLogs()
                 "media_list_req" -> sendMediaList()
                 "media_get_req" -> sendTrack(obj.optString("name", ""))
                 "media_get" -> sendTrack(obj.optString("name", ""))

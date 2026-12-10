@@ -25,6 +25,23 @@ except Exception:  # pragma: no cover
     av = None
 
 
+def status() -> str:
+    """Что с H.264 одной строкой — для журнала.
+
+    Без этого в журнале видно только «видео идёт JPEG»: не понять,
+    то ли библиотеки нет, то ли собеседник его не объявил.
+    """
+    if av is None:
+        return "библиотека av не установлена"
+    try:
+        codecs = av.codecs_available
+        return (f"av {av.__version__}, кодировщик libx264 — "
+                f"{'есть' if 'libx264' in codecs else 'нет'}, "
+                f"декодер h264 — {'есть' if 'h264' in codecs else 'нет'}")
+    except Exception:
+        return "av загружена, но список кодеков не читается"
+
+
 def available() -> bool:
     """Есть ли кодировщик и декодер H.264."""
     if av is None:

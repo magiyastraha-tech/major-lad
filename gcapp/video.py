@@ -87,6 +87,8 @@ class VideoSender:
     def start(self) -> tuple[bool, str]:
         if cv2 is None:
             return False, "Не установлен opencv-python — видео недоступно."
+        # Почему видео пошло тем или иным кодеком — в журнал сразу.
+        self.log(f"H.264: {video_h264.status()}. Выбрано: {self.codec}.")
         self._running = True
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
@@ -177,7 +179,16 @@ class VideoSender:
                                  f"{encoder.height}, ключевой кадр раз "
                                  f"в секунду.")
                     else:
-                        self.log("Видео: JPEG, каждый кадр отдельно.")
+                        # Причина важнее факта: по одной этой строке видно,
+                        # чинить библиотеку или ждать новую версию у
+                        # собеседника.
+                        if self.codec == "jpeg":
+                            reason = "JPEG выбран в настройках"
+                        elif not video_h264.available():
+                            reason = "H.264 нет библиотеки av"
+                        else:
+                            reason = "собеседник не объявил H.264"
+                        self.log(f"Видео: JPEG, каждый кадр отдельно ({reason}).")
                 if rate:
                     tokens = min(capacity, tokens + rate * max(0.0, min(dt, 1.0)))
                 ok, frame = cap.read()

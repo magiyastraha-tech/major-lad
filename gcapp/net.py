@@ -17,7 +17,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
-from . import config, history, media
+from . import config, history, media, runlog
 
 APP_PORT = 45801
 UDP_PORT = 45801
@@ -444,6 +444,24 @@ class Server:
             return False
         return session.send_file(path)
 
+    def request_logs(self) -> bool:
+        """Просит ученика прислать свои журналы: работу и падения.
+
+        Раньше журналы присылали вручную, и половина учеников этого
+        не делала. Теперь преподаватель нажимает кнопку, ученик отправляет
+        их сам, а сюда они ложатся в Data/Log с его именем в названии.
+        """
+        session = self.current()
+        if session is None:
+            self.on_status("В кабинете никого нет — журналы не запрошены.")
+            return False
+        ok = session.send_json({"type": "logs_req"})
+        if ok:
+            self.on_status("Запросил у ученика журналы — придут в папку Log.")
+        else:
+            self.on_status("Не удалось запросить журналы у ученика.")
+        return ok
+
     def request_media_list(self) -> bool:
         """Просит ученика прислать список его треков."""
         session = self.current()
@@ -629,7 +647,21 @@ class _Session:
                     data = recv_exact(self.conn, size)
                 except Exception:
                     break
-                if msg.get("media"):
+                if msg.get("log"):
+                    # Ответ на кнопку «Запросить журналы»: кладём рядом
+                    # со своим журналом, в Data/Log, с именем ученика —
+                    # иначе журналы разных учеников не различить.
+                    try:
+                        path = runlog.save_received_log(
+                            str(msg.get("name") or "журнал.log"), data,
+                            self.name)
+                    except OSError as exc:
+                        self.server.on_status(f"Журнал не сохранён: {exc}")
+                    else:
+                        self.server.on_status(
+                            f"Журнал ученика: Log/{path.name}.")
+                        runlog.write(f"Журнал ученика сохранён: {path.name}")
+                elif msg.get("media"):
                     # Ответ на запрос преподавателя: трек из папки Media
                     # ученика кладём в личную папку этого ученика, а не в
                     # общую Media: другим ученикам он виден не будет.
@@ -938,6 +970,10 @@ class Client:
                         self.on_status("Трек не найден в папке Media.")
                     else:
                         self.send_media(str(path))
+                elif kind == "logs_req":
+                    # Преподаватель нажал «Запросить журналы»: отправляем
+                    # свои сами, без возни с файлами и пересылкой вручную.
+                    self._send_logs(sock)
                 elif kind == "media_error":
                     self.on_status(str(msg.get("text") or "Трек не получен."))
                 elif kind == "video":
@@ -1019,6 +1055,35 @@ class Client:
         except OSError:
             self.disconnect()
             return False
+
+    def _send_logs(self, sock) -> None:
+        """Отправляет преподавателю журналы работы и падений.
+
+        Вызывается на его запрос — кнопкой «Запросить журналы». Что
+        отправлено, говорится вслух строкой состояния: ученику не нужно
+        ничего искать и пересылать вручную.
+        """
+        sent = []
+        for path in (runlog.log_path(), runlog.crash_path()):
+            try:
+                data = path.read_bytes()
+            except OSError:
+                continue
+            try:
+                send_json(sock, {"type": "file_start", "name": path.name,
+                                 "size": len(data), "log": True},
+                          self._send_lock)
+                with self._send_lock:
+                    sock.sendall(data)
+            except OSError:
+                self.on_status("Связь оборвалась, журналы не отправлены.")
+                return
+            sent.append(path.name)
+        if sent:
+            self.on_status("Журналы отправлены преподавателю: "
+                           + ", ".join(sent) + ".")
+        else:
+            self.on_status("Своих журналов не нашлось — отправлять нечего.")
 
     def send_file(self, path: str) -> bool:
         sock = self._sock

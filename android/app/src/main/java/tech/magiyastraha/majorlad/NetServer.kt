@@ -6,6 +6,7 @@ import org.json.JSONArray
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.DataInputStream
+import java.io.File
 import java.io.OutputStream
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -27,12 +28,14 @@ class NetServer(
     private val onFrame: (Bitmap) -> Unit,
     private val onFile: (name: String, path: String, media: Boolean) -> Unit,
     private val onMetro: (on: Boolean, bpm: Int, beats: Int, hello: Boolean) -> Unit,
-    private val history: (before: String, limit: Int) -> Pair<List<ChatMsg>, Boolean>,
+    private val history: (who: String, before: String, limit: Int) ->
+        Pair<List<ChatMsg>, Boolean>,
     private val mediaTracks: () -> List<Pair<String, Long>>,
     private val mediaBytes: (String) -> ByteArray?,
     private val onMediaList: (List<Pair<String, Long>>) -> Unit,
     private val onMediaError: (String) -> Unit,
     private val saveFile: (name: String, data: ByteArray, media: Boolean) -> String,
+    private val saveLog: (name: String, data: ByteArray) -> String,
 ) {
     private var serverSocket: ServerSocket? = null
     @Volatile private var running = false
@@ -104,6 +107,11 @@ class NetServer(
                 data)
         } catch (_: Exception) {
         }
+    }
+
+    /** Попросить у ученика его журналы работы: без просьбы он их не пришлёт. */
+    fun requestLogs() {
+        sendJson(mapOf("type" to "logs_req"))
     }
 
     /** Спросить у собеседника список его треков. */
@@ -180,7 +188,9 @@ class NetServer(
             try {
                 Proto.send(outStream, outLock,
                     mapOf("type" to "joined", "teacher" to myName))
-                val (chunk, more) = history("", 50)
+                // Переписка — именно этого ученика: у преподавателя
+                // разговор с каждым лежит отдельно.
+                val (chunk, more) = history(name, "", 50)
                 sendHistory(chunk, more)
             } catch (_: Exception) {
                 hangUp("lost")
@@ -221,17 +231,31 @@ class NetServer(
                 "chat_history_req" -> {
                     val before = obj.optString("before", "")
                     val limit = obj.optInt("limit", 50)
-                    val (chunk, more) = history(before, limit)
+                    val (chunk, more) = history(peerName, before, limit)
                     sendHistory(chunk, more)
                 }
                 "file_start" -> {
                     val name = obj.optString("name", "файл")
                     val size = obj.optInt("size", 0)
                     val media = obj.optBoolean("media", false)
+                    val log = obj.optBoolean("log", false)
                     if (size <= 0 || size > 200 * 1024 * 1024) continue
                     val data = Proto.readExact(inStream, size) ?: return
-                    val path = saveFile(name, data, media)
-                    post { onFile(name, path, media) }
+                    if (log) {
+                        // Журнал ученика — в папку журналов, с его именем:
+                        // иначе не понять, чей файл на разборе.
+                        val path = saveLog(name, data)
+                        RunLog.write("logs", "журнал ученика сохранён: $path")
+                        post {
+                            onStatus(
+                                if (path.isEmpty()) "Журнал ученика не сохранился"
+                                else "Журнал ученика: " + File(path).name
+                            )
+                        }
+                    } else {
+                        val path = saveFile(name, data, media)
+                        post { onFile(name, path, media) }
+                    }
                 }
                 // media_list без ключа tracks — просьба прислать список;
                 // с ключом — ответ собеседника. Отвечать на ответ нельзя,

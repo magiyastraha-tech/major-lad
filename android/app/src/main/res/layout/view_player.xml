@@ -36,6 +36,15 @@
             android:text="Удалить трек" />
     </LinearLayout>
 
+    <Button
+        android:id="@+id/btnOpenFolder"
+        android:layout_width="match_parent"
+        android:layout_height="48dp"
+        android:layout_marginTop="8dp"
+        android:contentDescription="Открыть папку с аудио"
+        android:text="Открыть папку с аудио"
+        android:textSize="15sp" />
+
     <TextView
         android:id="@+id/trackName"
         android:layout_width="match_parent"

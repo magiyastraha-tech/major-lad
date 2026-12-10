@@ -183,6 +183,21 @@ def data_dir() -> Path:
     return path
 
 
+def logs_dir() -> Path:
+    """Папка журналов: Data/Log.
+
+    Рядом с журналом преподавателя ложатся журналы учеников, присланные
+    кнопкой «Запросить журналы»: в имени файла — имя ученика, чтобы они
+    не путались между собой.
+    """
+    path = data_dir() / "Log"
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    return path
+
+
 def _merge_tree(src: Path, dst: Path) -> None:
     """Переносит содержимое папки, не затирая уже существующие файлы."""
     try:

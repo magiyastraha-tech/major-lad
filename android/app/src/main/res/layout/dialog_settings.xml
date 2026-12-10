@@ -241,11 +241,31 @@
             android:text="Отправить лог"
             android:textSize="15sp" />
 
+        <Button
+            android:id="@+id/btnLogRequest"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:layout_marginTop="8dp"
+            android:contentDescription="Запросить журналы ученика"
+            android:text="Запросить журналы ученика"
+            android:textSize="15sp"
+            android:visibility="gone" />
+
+        <Button
+            android:id="@+id/btnLogShareAll"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:layout_marginTop="8dp"
+            android:contentDescription="Отправить все журналы"
+            android:text="Отправить все журналы"
+            android:textSize="15sp"
+            android:visibility="gone" />
+
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
-            android:text="Включите запись перед занятием, повторите занятие, потом остановите и нажмите «Отправить лог» — выберите Telegram и отправьте файл преподавателю."
+            android:text="Запись идёт с запуска программы. Если что-то работает не так, нажмите «Отправить лог» — выберите Telegram и отправьте файл преподавателю. Преподаватель может и сам запросить журналы: тогда ученику делать ничего не нужно."
             android:textColor="#8f8f9c"
             android:textSize="15sp" />
     </LinearLayout>

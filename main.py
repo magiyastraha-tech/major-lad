@@ -36,7 +36,7 @@ _crash_file = None
 
 
 def _install_crash_log() -> None:
-    """Пишет в Data/crash.log стек жёсткого падения.
+    """Пишет в Data/Log стек жёсткого падения.
 
     Если программа закрывается сама — сбой в Qt, в звуковом потоке, —
     ни один обработчик Python не успевает сработать, в журнале остаётся
@@ -45,7 +45,7 @@ def _install_crash_log() -> None:
     """
     global _crash_file
     try:
-        _crash_file = open(config.data_dir() / "crash.log", "a",
+        _crash_file = open(runlog.crash_path(), "a",
                            encoding="utf-8")
         # Без этой строки по дампу нельзя понять, какая версия упала:
         # faulthandler пишет только стек.
