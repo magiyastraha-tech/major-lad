@@ -350,7 +350,19 @@ class FrameReassembler:
             if not video_h264.available():
                 return
             self._decoder = video_h264.H264Decoder(self.log)
+        restart = False
         with self._lock:
+            # Собеседник выключил и включил камеру — нумерация кадров пошла
+            # с начала. Такой кадр не «старый», а первый в новом потоке: без
+            # сброса все новые кадры выбрасывались как устаревшие, и экран
+            # оставался чёрным, пока номера снова не догонят прежние.
+            if (self._last_frame >= 0
+                    and (frame_id - self._last_frame < -30
+                         or frame_id - self._last_frame > 300)):
+                self._parts.clear()
+                self._last_frame = -1
+                self._next_frame = -1
+                restart = True
             # Кадр старше последнего собранного уже не нужен.
             if frame_id <= self._last_frame and frame_id != 0:
                 if frame_id < self._last_frame:
@@ -374,6 +386,8 @@ class FrameReassembler:
             self._parts.pop(frame_id, None)
             self._last_frame = frame_id
 
+        if restart and self._decoder is not None:
+            self._decoder.reset()
         if magic == MAGIC_VIDEO_H264:
             if gap and self._decoder is not None:
                 self._decoder.reset()

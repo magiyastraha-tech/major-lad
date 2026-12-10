@@ -351,6 +351,9 @@ MAGIC_AUDIO_OPUS_STEREO = b"GCA6"
 # пакет не разберёт.
 MAGIC_AUDIO_AAC = b"GCA7"
 MAGIC_VIDEO = b"GCV1"
+# Кадр H.264. Метка своя: сборщик кадров разбирает обе, а старый собеседник
+# чужую метку просто пропускает — связь от этого не рвётся.
+MAGIC_VIDEO_H264 = b"GCV2"
 
 # Байт возможностей в пакете GCC2. Старая версия шлёт просто b"\x01" —
 # значит, стерео она понимает, а сжатие нет.
@@ -3089,7 +3092,8 @@ class AudioEngine:
                                                 MAGIC_AUDIO_OPUS,
                                                 MAGIC_AUDIO_OPUS_STEREO,
                                                 MAGIC_AUDIO_AAC,
-                                                MAGIC_VIDEO):
+                                                MAGIC_VIDEO,
+                                                MAGIC_VIDEO_H264):
                 self._peer = addr
 
             if magic in (MAGIC_AUDIO, MAGIC_AUDIO_STEREO,
@@ -3216,7 +3220,10 @@ class AudioEngine:
                             pass
                     continue
                 self._write_peer(np.frombuffer(pcm, np.int16), False)
-            elif magic == MAGIC_VIDEO and self.on_video is not None:
+            elif magic in (MAGIC_VIDEO, MAGIC_VIDEO_H264) and self.on_video is not None:
+                # Обе метки идут в сборщик кадров: он сам разбирает, JPEG это
+                # или поток H.264. Без GCV2 здесь кадры H.264 молча
+                # выбрасывались, и видео у собеседника не появлялось вовсе.
                 self.on_video(data)
 
     def _send_loop(self, generation: int) -> None:
